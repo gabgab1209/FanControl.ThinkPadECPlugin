@@ -220,8 +220,9 @@ namespace FanControl.T14AMDPlugin
                 return false;
 
             // out[0]=mapped? [1]=base [2]=size [3]=va - verify we got the window.
+            // size must cover the RPM registers at 0x84/0x85 (the fixed module maps 0x100).
             return out4.Length > 0 && out4[0] != 0
-                && out4[1] == 0xFE00DA00 && out4[2] == 0x80;
+                && out4[1] == 0xFE00DA00 && out4[2] >= 0x86;
         }
 
         private bool ReadByte(byte register, out byte value)

@@ -6,7 +6,7 @@ No vulnerable third-party driver. No test signing. No Windows Memory Integrity (
 
 ## How it works
 
-On this chassis the classic `0x62/0x66` ACPI port protocol and the `0x1600` LPC ThinkPad window do not exist. The EC register RAM is only reachable through the DSDT ECOR MMIO opregion at physical `0xFE00DA00` (80 bytes).
+On this chassis the classic `0x62/0x66` ACPI port protocol and the `0x1600` LPC ThinkPad window do not exist. The EC register RAM is only reachable through the DSDT ECOR MMIO opregion at physical `0xFE00DA00`. The DSDT declares an 80-byte opregion, but the fan RPM registers at `0x84/0x85` live in the upper half of the same 256-byte EC window, so the module maps the full `0x100` bytes.
 
 The plugin loads the **ThinkPadECMMIO** module into [namazso's signed PawnIO driver](https://github.com/namazso/PawnIO):
 
