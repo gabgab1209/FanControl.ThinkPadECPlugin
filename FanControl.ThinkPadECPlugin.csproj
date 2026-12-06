@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>FanControl.ThinkPadECPlugin</AssemblyName>
+    <RootNamespace>FanControl.T14AMDPlugin</RootNamespace>
+    <OutputType>Library</OutputType>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableDefaultEmbeddedResourceItems>false</EnableDefaultEmbeddedResourceItems>
+    <LangVersion>latest</LangVersion>
+    <Version>1.0.0.0</Version>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- FanControl.Plugins.dll: run build\fetch-fancontrol-plugindll.ps1 first -->
+    <Reference Include="FanControl.Plugins">
+      <HintPath>Dlls\FanControl.Plugins.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="FanControl.T14AMDPlugin.cs" />
+    <Compile Include="T14EcAccess.cs" />
+    <Compile Include="T14EcFanSensor.cs" />
+    <Compile Include="T14EcControlSensor.cs" />
+    <Compile Include="PawnIoClient.cs" />
+    <Compile Include="EcModuleBlob.cs" />
+  </ItemGroup>
+</Project>
