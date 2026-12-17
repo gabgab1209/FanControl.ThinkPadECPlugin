@@ -1,105 +1,122 @@
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 
 namespace FanControl.T14AMDPlugin
 {
     /// <summary>
-    /// Minimal user-mode client for the signed PawnIO driver (namazso/PawnIO,
-    /// WHQL-signed, HVCI-safe). Loads a signed module blob (.bin) and executes
-    /// its named functions. Mirrors the wire protocol used by LibreHardwareMonitor:
-    ///
-    ///   device:  \\?\GLOBALROOT\Device\PawnIO
-    ///   load:    IOCTL 0x821&lt;&lt;2 | DEVICE_TYPE, input = raw signed .bin blob
-    ///   execute: IOCTL 0x841&lt;&lt;2 | DEVICE_TYPE
-    ///            input  = [32-byte ASCII function name][64-bit slot per value]
-    ///            output   = [64-bit slot per value]
-    ///
-    /// No services are created and no elevation is required: the kernel driver
-    /// is already installed and running, and the module's own guards
-    /// (arch / CPU family / SMBIOS) decide whether it binds.
+    /// User-mode client for the PawnIO driver, following the documented
+    /// integration path (PawnIO.Modules wiki, "Using PawnIO Modules"):
+    /// locate PawnIO via the registry uninstall key (fallback
+    /// %ProgramFiles%\PawnIO), load PawnIOLib.dll and call its
+    /// pawnio_open / pawnio_load / pawnio_execute / pawnio_close API.
     /// </summary>
     internal sealed class PawnIoClient : IDisposable
     {
-        private const uint DeviceType = 41394u << 16;
-        private const int FnNameLength = 32;
-        private const uint IoctlLoadBinary = 0x821 << 2;
-        private const uint IoctlExecuteFn = 0x841 << 2;
+        private const string UninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO";
 
-        private const uint GenericReadWrite = 0xC0000000;
-        private const uint ShareReadWrite = 3;
-        private const uint OpenExisting = 3;
-        private const uint FileNormal = 0;
+        // HRESULT STDMETHODCALLTYPE, matching STDAPICALLTYPE in PawnIOLib.h.
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIoOpen(out IntPtr handle);
 
-        private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIoLoad(IntPtr handle, byte[] blob, UIntPtr size);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIoExecute(
+            IntPtr handle,
+            [MarshalAs(UnmanagedType.LPStr)] string name,
+            [In] long[] inValues,
+            UIntPtr inSize,
+            [Out] long[] outValues,
+            UIntPtr outSize,
+            out UIntPtr returnSize);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int PawnIoClose(IntPtr handle);
 
         private readonly object _gate = new object();
-        private IntPtr _device = InvalidHandle;
+        private IntPtr _lib;
+        private IntPtr _handle;
+        private PawnIoExecute _execute;
+        private PawnIoClose _close;
         private bool _disposed;
 
         public PawnIoClient(byte[] moduleBlob)
         {
-            if (moduleBlob == null || moduleBlob.Length < 32)
+            if (moduleBlob == null || moduleBlob.Length == 0)
                 return;
 
-            _device = CreateFileW(@"\\?\GLOBALROOT\Device\PawnIO",
-                GenericReadWrite, ShareReadWrite, IntPtr.Zero,
-                OpenExisting, FileNormal, IntPtr.Zero);
-            if (_device == InvalidHandle || _device == IntPtr.Zero)
+            string dir = FindInstallDir();
+            if (dir == null)
                 return;
 
-            uint returned;
-            bool loaded = DeviceIoControl(_device, DeviceType | IoctlLoadBinary,
-                moduleBlob, (uint)moduleBlob.Length,
-                null, 0, out returned, IntPtr.Zero);
-            if (!loaded)
+            _lib = LoadLibraryW(Path.Combine(dir, "PawnIOLib.dll"));
+            if (_lib == IntPtr.Zero)
+                return;
+
+            PawnIoOpen open = (PawnIoOpen)Bind(_lib, "pawnio_open", typeof(PawnIoOpen));
+            PawnIoLoad load = (PawnIoLoad)Bind(_lib, "pawnio_load", typeof(PawnIoLoad));
+            _execute = (PawnIoExecute)Bind(_lib, "pawnio_execute", typeof(PawnIoExecute));
+            _close = (PawnIoClose)Bind(_lib, "pawnio_close", typeof(PawnIoClose));
+
+            if (open == null || load == null || _execute == null || _close == null)
             {
-                CloseHandleWin(_device);
-                _device = InvalidHandle;
+                Cleanup();
+                return;
+            }
+
+            IntPtr handle;
+            if (open(out handle) < 0 || handle == IntPtr.Zero)
+            {
+                Cleanup();
+                return;
+            }
+            _handle = handle;
+
+            if (load(_handle, moduleBlob, (UIntPtr)moduleBlob.Length) < 0)
+            {
+                Cleanup();
+                return;
             }
         }
 
-        /// <summary>True when the PawnIO device was opened and the module loaded.</summary>
-        public bool IsLoaded => _device != InvalidHandle && _device != IntPtr.Zero && !_disposed;
+        /// <summary>True when PawnIOLib opened the driver and loaded the module.</summary>
+        public bool IsLoaded => _handle != IntPtr.Zero && _lib != IntPtr.Zero && !_disposed;
 
         /// <summary>
         /// Executes a named module function. inValues/outValues are 64-bit slots.
-        /// Returns false (and leaves outValues zeroed) on transport failure.
+        /// Returns false on transport failure.
         /// </summary>
         public bool Execute(string functionName, long[] inValues, long[] outValues)
         {
             if (!IsLoaded)
                 return false;
 
-            int outBytes = outValues != null ? outValues.Length * 8 : 0;
-            int inSlots = inValues != null ? inValues.Length : 0;
-            byte[] input = new byte[FnNameLength + inSlots * 8];
-            byte[] output = new byte[outBytes];
-
-            string name = functionName;
-            int nameLen = Math.Min(FnNameLength - 1, name.Length);
-            for (int i = 0; i < nameLen; i++)
-                input[i] = (byte)name[i]; // module names are ASCII
-            if (inValues != null)
-                Buffer.BlockCopy(inValues, 0, input, FnNameLength, inSlots * 8);
-
-            uint returned;
             lock (_gate)
             {
                 if (!IsLoaded)
                     return false;
 
-                bool ok = DeviceIoControl(_device, DeviceType | IoctlExecuteFn,
-                    input, (uint)input.Length,
-                    output, (uint)output.Length, out returned, IntPtr.Zero);
-                if (!ok || outValues == null)
+                try
+                {
+                    UIntPtr written;
+                    int hr = _execute(
+                        _handle,
+                        functionName,
+                        inValues,
+                        (UIntPtr)(inValues != null ? inValues.Length : 0),
+                        outValues,
+                        (UIntPtr)(outValues != null ? outValues.Length : 0),
+                        out written);
+                    return hr >= 0;
+                }
+                catch
+                {
                     return false;
+                }
             }
-
-            int n = (int)(returned / 8);
-            int toCopy = Math.Min(n, outValues.Length);
-            for (int i = 0; i < toCopy; i++)
-                outValues[i] = BitConverter.ToInt64(output, i * 8);
-            return true;
         }
 
         public void Dispose()
@@ -107,25 +124,72 @@ namespace FanControl.T14AMDPlugin
             if (_disposed)
                 return;
             _disposed = true;
-
-            CloseHandleWin(_device);
-            _device = InvalidHandle;
+            Cleanup();
         }
 
-        private static bool CloseHandleWin(IntPtr handle)
+        private void Cleanup()
         {
-            return handle != InvalidHandle && handle != IntPtr.Zero && CloseHandle(handle);
+            if (_handle != IntPtr.Zero)
+            {
+                try
+                {
+                    if (_close != null)
+                        _close(_handle);
+                }
+                catch
+                {
+                    // Ignore close failures.
+                }
+                _handle = IntPtr.Zero;
+            }
+
+            if (_lib != IntPtr.Zero)
+            {
+                FreeLibrary(_lib);
+                _lib = IntPtr.Zero;
+            }
+
+            _execute = null;
+            _close = null;
+        }
+
+        private static string FindInstallDir()
+        {
+            string dir = null;
+            try
+            {
+                using (RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (RegistryKey key = baseKey.OpenSubKey(UninstallKey))
+                {
+                    if (key != null)
+                        dir = key.GetValue("InstallLocation") as string;
+                }
+            }
+            catch
+            {
+                // Fall through to the default location.
+            }
+
+            if (string.IsNullOrEmpty(dir))
+                dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "PawnIO");
+
+            dir = dir.Trim().Trim('"');
+            return Directory.Exists(dir) ? dir : null;
+        }
+
+        private static Delegate Bind(IntPtr lib, string name, Type delegateType)
+        {
+            IntPtr proc = GetProcAddress(lib, name);
+            return proc == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer(proc, delegateType);
         }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr CreateFileW(string name, uint desiredAccess, uint shareMode,
-            IntPtr secAttr, uint disposition, uint flags, IntPtr template);
+        private static extern IntPtr LoadLibraryW(string path);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        private static extern IntPtr GetProcAddress(IntPtr module, string name);
 
         [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(IntPtr device, uint code, byte[] inBuffer, uint inBufferSize,
-            byte[] outBuffer, uint outBufferSize, out uint bytesReturned, IntPtr overlapped);
-
-        [DllImport("kernel32.dll")]
-        private static extern bool CloseHandle(IntPtr handle);
+        private static extern bool FreeLibrary(IntPtr module);
     }
 }
